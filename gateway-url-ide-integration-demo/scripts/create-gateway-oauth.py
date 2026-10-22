@@ -54,15 +54,22 @@ def main():
 
     # Entra ID specific flags
     parser.add_argument('--entra', action='store_true',
-                        help='Use Entra ID (Azure AD) mode. Switches from allowedScopes to '
-                             'customClaims on "scp" claim — required because Entra uses "scp" '
-                             'instead of the RFC-standard "scope" claim name that AgentCore checks.')
+                        help='Use Entra ID (Azure AD) mode. AgentCore\'s allowedScopes checks '
+                             'the "scope" claim (RFC standard) but Entra sends "scp". '
+                             'AgentCore also blocks "scp" from customClaims. This flag uses '
+                             'customClaims on the "roles" claim (App Roles) as the workaround. '
+                             'Requires creating an App Role on the Entra App Registration and '
+                             'assigning developers to it. See ENTRA_ID_OAUTH.md for details.')
     parser.add_argument('--entra-vscode-client-id',
                         help='Entra client ID for the VS Code / MCP client app (azp claim). '
                              'Required when --entra is set.')
     parser.add_argument('--entra-scope', default='access_as_user',
-                        help='Scope name to check in the "scp" claim (default: access_as_user). '
-                             'Only used when --entra is set.')
+                        help='App Role value to check in the "roles" claim (default: access_as_user). '
+                             'Only used when --entra is set and --entra-no-scope-check is not set.')
+    parser.add_argument('--entra-no-scope-check', action='store_true',
+                        help='Skip all scope/role checking. Relies on allowedAudience + allowedClients '
+                             '+ discoveryUrl for authentication. Cedar RBAC still enforces authorization. '
+                             'Use this as a fast unblock while working on App Role configuration.')
 
     args = parser.parse_args()
 
@@ -137,37 +144,57 @@ def main():
 
     # ── Build authorizer configuration ──
     if args.entra:
-        # Entra ID path: use customClaims to check the "scp" claim directly.
+        # Entra ID path.
         #
-        # WHY: AgentCore's allowedScopes checks the "scope" claim (RFC 6749 standard).
-        # Entra ID access tokens carry delegated permissions in "scp" (Microsoft non-standard).
-        # These are different claim names — allowedScopes silently fails with Entra tokens
-        # because it never finds a "scope" claim to compare against. customClaims with
-        # inboundTokenClaimName="scp" is the correct workaround.
+        # WHY NOT allowedScopes: AgentCore checks the "scope" claim (RFC 6749 standard).
+        # Entra access tokens carry delegated permissions in "scp" (Microsoft non-standard).
+        # These are different claim names — allowedScopes silently fails with Entra tokens.
         #
-        # allowedAudience = the API App Registration client ID (matches "aud" in Entra token)
-        # allowedClients  = the VS Code / requester App Registration client ID (matches "azp")
-        authorizer_config = {
-            'customJWTAuthorizer': {
-                'discoveryUrl': discovery_url,
-                'allowedAudience': [args.cognito_client_id],
-                'allowedClients': [args.entra_vscode_client_id],
-                'customClaims': [
-                    {
-                        'inboundTokenClaimName': 'scp',
-                        'inboundTokenClaimValueType': 'STRING',
-                        'authorizingClaimMatchValue': {
-                            'claimMatchValue': {
-                                'matchValueString': args.entra_scope
-                            },
-                            'claimMatchOperator': 'CONTAINS'
-                        }
-                    }
-                ]
+        # WHY NOT customClaims on "scp": AgentCore explicitly blocks "scp" as a customClaims
+        # name and returns: "Custom claim name can't be 'scp'. Please configure claims in
+        # the allowed_scopes field."  This is a confirmed AgentCore service gap.
+        #
+        # WORKAROUND A (--entra, default): Use Entra App Roles. App Role assignments appear
+        # in the "roles" array claim, which AgentCore allows in customClaims. Requires
+        # creating an App Role on the App Registration and assigning developers to it.
+        #
+        # WORKAROUND B (--entra-no-scope-check): Remove scope checking entirely. Authentication
+        # relies on allowedAudience (aud) + allowedClients (azp) + discoveryUrl (iss).
+        # Cedar RBAC still controls which tools each team can call.
+        if args.entra_no_scope_check:
+            authorizer_config = {
+                'customJWTAuthorizer': {
+                    'discoveryUrl': discovery_url,
+                    'allowedAudience': [args.cognito_client_id],
+                    'allowedClients': [args.entra_vscode_client_id],
+                }
             }
-        }
-        print(f"Using Entra ID mode: discoveryUrl={discovery_url}, scp={args.entra_scope}",
-              file=sys.stderr)
+            print("Using Entra ID mode (no scope check): aud+azp+iss only, Cedar handles authz",
+                  file=sys.stderr)
+        else:
+            authorizer_config = {
+                'customJWTAuthorizer': {
+                    'discoveryUrl': discovery_url,
+                    'allowedAudience': [args.cognito_client_id],
+                    'allowedClients': [args.entra_vscode_client_id],
+                    'customClaims': [
+                        {
+                            'inboundTokenClaimName': 'roles',
+                            'inboundTokenClaimValueType': 'STRING_ARRAY',
+                            'authorizingClaimMatchValue': {
+                                'claimMatchValue': {
+                                    'matchValueStringList': [args.entra_scope]
+                                },
+                                'claimMatchOperator': 'CONTAINS_ANY'
+                            }
+                        }
+                    ]
+                }
+            }
+            print(f"Using Entra ID mode (App Roles): checking roles claim contains '{args.entra_scope}'",
+                  file=sys.stderr)
+            print("NOTE: Ensure developers have the App Role assigned in Entra Enterprise Applications",
+                  file=sys.stderr)
     else:
         # Cognito path: standard allowedAudience + allowedClients
         authorizer_config = {

@@ -372,11 +372,27 @@ If you are using a C# client or the Microsoft Dev Toolkit and are receiving a Gr
 
 **"insufficient_scope" even though aud, azp, iss, and scp all look correct**
 
-This is a confirmed incompatibility between AgentCore's `allowedScopes` feature and Entra ID.
+This is a confirmed service-level incompatibility between AgentCore and Entra ID with no direct configuration workaround today.
 
-AgentCore's `allowedScopes` validation reads the `scope` claim from the JWT (the RFC 6749 standard claim name). Entra ID v2.0 access tokens do not include a `scope` claim. Entra puts delegated permissions in a claim named `scp` (Microsoft's own non-standard name). These are two different claim names and AgentCore never finds the value it is looking for, no matter what scope the token actually contains.
+**Root cause**
 
-The fix is to remove `allowedScopes` from your gateway configuration entirely and replace it with `customClaims`, which lets you specify exactly which claim name to check:
+AgentCore's `allowedScopes` validates against the `scope` claim (RFC 6749 standard). Entra ID v2.0 access tokens carry delegated permissions in `scp` (Microsoft non-standard). These are different claim names so AgentCore never finds the value it is looking for.
+
+The natural workaround would be to use `customClaims` with `inboundTokenClaimName: "scp"`, but AgentCore explicitly blocks `scp` as a custom claim name and returns:
+
+```
+Custom claim name can't be 'scp'. Please configure claims in the allowed_scopes field
+```
+
+This creates a dead end: `allowedScopes` cannot work with Entra tokens, and `customClaims` blocks the workaround. There are two viable paths.
+
+**Path A: Use Entra App Roles instead of delegated scopes (recommended)**
+
+Entra access tokens carry App Role assignments in a `roles` array claim. AgentCore does not block `roles` from `customClaims`. Converting the delegated permission to an App Role makes the token carry a claim that AgentCore can actually check.
+
+In the Entra portal go to your App Registration and open App roles. Create a new App Role with value `access_as_user`, allowed member types set to Users/Groups. Then go to Enterprise Applications, find your App Registration, open Users and Groups, and assign the developer users or groups to the `access_as_user` role.
+
+Update the gateway authorizer to use `customClaims` on `roles`:
 
 ```bash
 aws bedrock-agentcore-control update-gateway \
@@ -392,13 +408,13 @@ aws bedrock-agentcore-control update-gateway \
       "allowedClients": ["YOUR_VSCODE_CLIENT_ID"],
       "customClaims": [
         {
-          "inboundTokenClaimName": "scp",
-          "inboundTokenClaimValueType": "STRING",
+          "inboundTokenClaimName": "roles",
+          "inboundTokenClaimValueType": "STRING_ARRAY",
           "authorizingClaimMatchValue": {
             "claimMatchValue": {
-              "matchValueString": "access_as_user"
+              "matchValueStringList": ["access_as_user"]
             },
-            "claimMatchOperator": "CONTAINS"
+            "claimMatchOperator": "CONTAINS_ANY"
           }
         }
       ]
@@ -406,9 +422,7 @@ aws bedrock-agentcore-control update-gateway \
   }'
 ```
 
-`allowedScopes` is removed entirely. The `customClaims` block replaces it. `CONTAINS` is used because the `scp` claim is a space-separated string and you want to confirm `access_as_user` appears somewhere in it. Replace `access_as_user` with whatever scope name your App Registration exposes.
-
-If you want to also use `create-gateway-oauth.py` from this repo to create the gateway with the correct Entra config, pass the `--entra` flag:
+To create a new gateway with this configuration from the start, use the `--entra` flag:
 
 ```bash
 python3 scripts/create-gateway-oauth.py \
@@ -422,7 +436,46 @@ python3 scripts/create-gateway-oauth.py \
   --entra-scope access_as_user
 ```
 
-This is also worth reporting to AWS support. The specific ask is: AgentCore's `allowedScopes` should check both `scope` and `scp` claim names, or at minimum document that `allowedScopes` does not work with Entra access tokens and that `customClaims` is the correct approach.
+**Path B: Remove allowedScopes entirely (fastest unblock)**
+
+Remove `allowedScopes` and `customClaims` from the gateway config. Authentication relies on `allowedAudience`, `allowedClients`, and `discoveryUrl`. Cedar RBAC remains fully enforced for authorization — which tools each team can call is still controlled by Cedar policies.
+
+```bash
+aws bedrock-agentcore-control update-gateway \
+  --gateway-identifier YOUR_GATEWAY_ID \
+  --region YOUR_REGION \
+  --name YOUR_GATEWAY_NAME \
+  --role-arn YOUR_GATEWAY_ROLE_ARN \
+  --authorizer-type CUSTOM_JWT \
+  --authorizer-configuration '{
+    "customJWTAuthorizer": {
+      "discoveryUrl": "https://login.microsoftonline.com/YOUR_TENANT_ID/v2.0/.well-known/openid-configuration",
+      "allowedAudience": ["YOUR_API_CLIENT_ID"],
+      "allowedClients": ["YOUR_VSCODE_CLIENT_ID"]
+    }
+  }'
+```
+
+To create a gateway without scope checking, use `--entra-no-scope-check`:
+
+```bash
+python3 scripts/create-gateway-oauth.py \
+  --region YOUR_REGION \
+  --cognito-pool-id YOUR_TENANT_ID \
+  --cognito-client-id YOUR_API_CLIENT_ID \
+  --account-id YOUR_AWS_ACCOUNT_ID \
+  --prefix mcp-demo \
+  --entra \
+  --entra-vscode-client-id YOUR_VSCODE_CLIENT_ID \
+  --entra-no-scope-check
+```
+
+**AWS support case**
+
+The CloudFormation error message is the key evidence:
+`Custom claim name can't be 'scp'. Please configure claims in the allowed_scopes field`
+
+This confirms `scp` is blocked in `customClaims` and users are redirected to `allowedScopes` — which only checks `scope`, a claim Entra does not send. The ask for AWS: either have `allowedScopes` check both `scope` and `scp`, or remove the restriction that prevents `scp` from being used in `customClaims`.
 
 **"insufficient_scope" and the gateway returns WWW-Authenticate with a scope URI containing the CloudFront domain**
 
