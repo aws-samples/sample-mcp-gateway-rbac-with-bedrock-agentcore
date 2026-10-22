@@ -370,7 +370,63 @@ The proxy source is at `npm-package/customer-gateway-proxy/bin/oauth-proxy.py` a
 
 If you are using a C# client or the Microsoft Dev Toolkit and are receiving a Graph API v1 token instead of your App Registration token, this means the client is requesting the Microsoft Graph resource (`https://graph.microsoft.com`) rather than your App Registration. Make sure the scope points to your App Registration (`api://YOUR_CLIENT_ID/.default`) and not to any Microsoft Graph endpoint.
 
-**"AADSTS50011: The redirect URI does not match"**
+**"insufficient_scope" even though aud, azp, iss, and scp all look correct**
+
+This is a confirmed incompatibility between AgentCore's `allowedScopes` feature and Entra ID.
+
+AgentCore's `allowedScopes` validation reads the `scope` claim from the JWT (the RFC 6749 standard claim name). Entra ID v2.0 access tokens do not include a `scope` claim. Entra puts delegated permissions in a claim named `scp` (Microsoft's own non-standard name). These are two different claim names and AgentCore never finds the value it is looking for, no matter what scope the token actually contains.
+
+The fix is to remove `allowedScopes` from your gateway configuration entirely and replace it with `customClaims`, which lets you specify exactly which claim name to check:
+
+```bash
+aws bedrock-agentcore-control update-gateway \
+  --gateway-identifier YOUR_GATEWAY_ID \
+  --region YOUR_REGION \
+  --name YOUR_GATEWAY_NAME \
+  --role-arn YOUR_GATEWAY_ROLE_ARN \
+  --authorizer-type CUSTOM_JWT \
+  --authorizer-configuration '{
+    "customJWTAuthorizer": {
+      "discoveryUrl": "https://login.microsoftonline.com/YOUR_TENANT_ID/v2.0/.well-known/openid-configuration",
+      "allowedAudience": ["YOUR_API_CLIENT_ID"],
+      "allowedClients": ["YOUR_VSCODE_CLIENT_ID"],
+      "customClaims": [
+        {
+          "inboundTokenClaimName": "scp",
+          "inboundTokenClaimValueType": "STRING",
+          "authorizingClaimMatchValue": {
+            "claimMatchValue": {
+              "matchValueString": "access_as_user"
+            },
+            "claimMatchOperator": "CONTAINS"
+          }
+        }
+      ]
+    }
+  }'
+```
+
+`allowedScopes` is removed entirely. The `customClaims` block replaces it. `CONTAINS` is used because the `scp` claim is a space-separated string and you want to confirm `access_as_user` appears somewhere in it. Replace `access_as_user` with whatever scope name your App Registration exposes.
+
+If you want to also use `create-gateway-oauth.py` from this repo to create the gateway with the correct Entra config, pass the `--entra` flag:
+
+```bash
+python3 scripts/create-gateway-oauth.py \
+  --region YOUR_REGION \
+  --cognito-pool-id YOUR_TENANT_ID \
+  --cognito-client-id YOUR_API_CLIENT_ID \
+  --account-id YOUR_AWS_ACCOUNT_ID \
+  --prefix mcp-demo \
+  --entra \
+  --entra-vscode-client-id YOUR_VSCODE_CLIENT_ID \
+  --entra-scope access_as_user
+```
+
+This is also worth reporting to AWS support. The specific ask is: AgentCore's `allowedScopes` should check both `scope` and `scp` claim names, or at minimum document that `allowedScopes` does not work with Entra access tokens and that `customClaims` is the correct approach.
+
+**"insufficient_scope" and the gateway returns WWW-Authenticate with a scope URI containing the CloudFront domain**
+
+
 
 The redirect URI VS Code actually used does not match any URI registered on the App
 Registration. Open the App Registration in the portal, go to Authentication, and
