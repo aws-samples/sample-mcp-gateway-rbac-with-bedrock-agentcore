@@ -18,6 +18,14 @@ Parameters:
       Full AgentCore Gateway URL including /mcp path.
       Example: https://abc123.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp
     AllowedPattern: "https://.+"
+  AdvertisedScope:
+    Type: String
+    Default: ""
+    Description: >
+      Optional. The full scope URI to advertise in the OAuth metadata and
+      Bearer challenges. Should match the scope exposed on your Entra App
+      Registration, e.g. https://your-custom-domain/mcp/access_as_user.
+      Leave empty to preserve the gateway's original scope advertisement.
 
 Outputs:
   RelayUrl:
@@ -90,61 +98,141 @@ Resources:
               lib.get(url, (res) => {
                 let data = '';
                 res.on('data', chunk => data += chunk);
-                res.on('end', () => resolve({ status: res.statusCode, body: data }));
+                res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
               }).on('error', reject);
             });
           }
 
+          // Rewrite a WWW-Authenticate Bearer challenge so it advertises the
+          // custom CloudFront domain instead of the raw AgentCore gateway URL.
+          //
+          // VS Code reads this header after a 401 and uses the resource_metadata
+          // URL to discover the authorization server. If that URL points at the
+          // raw gateway origin, discovery fails because VS Code cannot reach it
+          // directly (it only talks to the CloudFront custom domain).
+          //
+          // We also rewrite the "scope" parameter in the challenge so it
+          // advertises the full custom-domain scope URI that matches what the
+          // Entra App Registration exposes as its Application ID URI scope.
+          function rewriteBearerChallenge(headerValue, gatewayOrigin, customOrigin, advertisedScope) {
+            if (!headerValue) return headerValue;
+            let rewritten = headerValue;
+
+            // Replace all occurrences of the raw gateway origin with custom domain
+            const gatewayHost = gatewayOrigin.replace(/^https?:\/\//, '');
+            const customHost  = customOrigin.replace(/^https?:\/\//, '');
+            rewritten = rewritten.split(gatewayHost).join(customHost);
+
+            // Rewrite the scope parameter to the full custom-domain URI if present
+            // e.g. scope="access_as_user" -> scope="https://custom-domain/mcp/access_as_user"
+            if (advertisedScope && !rewritten.includes('scope="https://')) {
+              rewritten = rewritten.replace(
+                /scope="([^"]+)"/,
+                `scope="${advertisedScope}"`
+              );
+            }
+
+            return rewritten;
+          }
+
           exports.handler = async (event) => {
-            const request = event.Records[0].cf.request;
-            const uri = request.uri;
+            const request  = event.Records[0].cf.request;
+            const response = event.Records[0].cf.response;
+            const uri      = request.uri;
 
-            // Only intercept the oauth-protected-resource well-known endpoint
-            if (!uri.startsWith(WELL_KNOWN_PATH)) {
-              return request; // pass through unchanged
+            // Read config headers injected by CloudFront origin custom headers
+            const reqHeaders    = request.headers;
+            const gatewayHeader = reqHeaders['x-gateway-origin'];
+            const scopeHeader   = reqHeaders['x-advertised-scope'];
+
+            const gatewayOrigin   = gatewayHeader  && gatewayHeader[0]  ? gatewayHeader[0].value  : '';
+            const advertisedScope = scopeHeader     && scopeHeader[0]    ? scopeHeader[0].value     : '';
+
+            // ── Origin-Request event: intercept /.well-known metadata ──────────────
+            // This branch runs before the request reaches the gateway origin.
+            // We fetch the metadata ourselves, clean it, and return it directly.
+            if (request && !response) {
+              if (!uri.startsWith(WELL_KNOWN_PATH)) {
+                return request; // pass through unchanged
+              }
+
+              if (!gatewayOrigin) {
+                return {
+                  status: '502',
+                  statusDescription: 'Bad Gateway',
+                  headers: { 'content-type': [{ key: 'Content-Type', value: 'application/json' }] },
+                  body: JSON.stringify({ error: 'Missing x-gateway-origin header' }),
+                };
+              }
+
+              const upstreamUrl = `${gatewayOrigin}${uri}`;
+              const customOrigin = `https://${request.headers.host[0].value}`;
+
+              try {
+                const { status, body } = await fetchUrl(upstreamUrl);
+                let metadata = {};
+                try { metadata = JSON.parse(body); } catch (_) {}
+
+                // Rewrite the resource field to the custom CloudFront domain.
+                // This is the URL VS Code will use as the OAuth resource identifier.
+                // It must match the Application ID URI on the Entra App Registration.
+                if (metadata.resource) {
+                  metadata.resource = metadata.resource
+                    .split(gatewayOrigin.replace(/^https?:\/\//, ''))
+                    .join(customOrigin.replace(/^https?:\/\//, ''));
+                }
+
+                // Rewrite resource_metadata to point at the custom domain
+                if (metadata.resource_metadata) {
+                  metadata.resource_metadata = metadata.resource_metadata
+                    .split(gatewayOrigin.replace(/^https?:\/\//, ''))
+                    .join(customOrigin.replace(/^https?:\/\//, ''));
+                }
+
+                // Advertise the full scope URI so VS Code requests the correct
+                // scope from Entra (matching the App Registration's exposed scope)
+                if (advertisedScope) {
+                  metadata.scopes_supported = [advertisedScope];
+                }
+
+                return {
+                  status: String(status),
+                  statusDescription: 'OK',
+                  headers: {
+                    'content-type': [{ key: 'Content-Type', value: 'application/json' }],
+                    'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
+                    'access-control-allow-origin': [{ key: 'Access-Control-Allow-Origin', value: '*' }],
+                  },
+                  body: JSON.stringify(metadata),
+                };
+              } catch (err) {
+                return {
+                  status: '502',
+                  statusDescription: 'Bad Gateway',
+                  headers: { 'content-type': [{ key: 'Content-Type', value: 'application/json' }] },
+                  body: JSON.stringify({ error: String(err.message) }),
+                };
+              }
             }
 
-            // Read the real gateway origin from the custom header injected by CloudFront
-            const headers = request.headers;
-            const gatewayOriginHeader = headers['x-gateway-origin'];
-            if (!gatewayOriginHeader || !gatewayOriginHeader[0]) {
-              return {
-                status: '502',
-                statusDescription: 'Bad Gateway',
-                headers: { 'content-type': [{ key: 'Content-Type', value: 'application/json' }] },
-                body: JSON.stringify({ error: 'Missing x-gateway-origin header' }),
-              };
+            // ── Origin-Response event: rewrite Bearer challenge headers ────────────
+            // This branch runs after the gateway returns a response.
+            // A 401 from AgentCore carries a WWW-Authenticate header with
+            // resource_metadata and scope values pointing at the raw gateway URL.
+            // VS Code reads this and must see the custom domain instead.
+            if (response) {
+              const wwwAuth = response.headers['www-authenticate'];
+              if (wwwAuth && gatewayOrigin) {
+                const customOrigin = `https://${request.headers.host[0].value}`;
+                response.headers['www-authenticate'] = wwwAuth.map(h => ({
+                  key: h.key,
+                  value: rewriteBearerChallenge(h.value, gatewayOrigin, customOrigin, advertisedScope),
+                }));
+              }
+              return response;
             }
 
-            const gatewayOrigin = gatewayOriginHeader[0].value;
-            const upstreamUrl = `${gatewayOrigin}${uri}`;
-
-            try {
-              const { status, body } = await fetchUrl(upstreamUrl);
-              let metadata = {};
-              try { metadata = JSON.parse(body); } catch (_) {}
-
-              // Remove the "resource" field — this is what causes AADSTS9010010
-              delete metadata.resource;
-
-              return {
-                status: String(status),
-                statusDescription: 'OK',
-                headers: {
-                  'content-type': [{ key: 'Content-Type', value: 'application/json' }],
-                  'cache-control': [{ key: 'Cache-Control', value: 'no-store' }],
-                  'access-control-allow-origin': [{ key: 'Access-Control-Allow-Origin', value: '*' }],
-                },
-                body: JSON.stringify(metadata),
-              };
-            } catch (err) {
-              return {
-                status: '502',
-                statusDescription: 'Bad Gateway',
-                headers: { 'content-type': [{ key: 'Content-Type', value: 'application/json' }] },
-                body: JSON.stringify({ error: String(err.message) }),
-              };
-            }
+            return request;
           };
       Tags:
         - Key: builder
@@ -188,8 +276,8 @@ Resources:
               OriginProtocolPolicy: https-only
               OriginSSLProtocols:
                 - TLSv1.2
-            # Inject the full gateway origin as a custom header so Lambda@Edge
-            # can construct the upstream URL for well-known requests
+            # Inject config headers so Lambda@Edge knows the gateway origin
+            # and what scope to advertise in the OAuth metadata
             OriginCustomHeaders:
               - HeaderName: x-gateway-origin
                 HeaderValue: !Sub
@@ -199,6 +287,8 @@ Resources:
                       - !Split
                         - "/"
                         - !Ref GatewayUrl
+              - HeaderName: x-advertised-scope
+                HeaderValue: !Ref AdvertisedScope
 
         DefaultCacheBehavior:
           TargetOriginId: AgentCoreGateway
@@ -220,6 +310,9 @@ Resources:
           # Lambda@Edge on Origin Request — intercepts well-known endpoint
           LambdaFunctionAssociations:
             - EventType: origin-request
+              LambdaFunctionARN: !Ref RelayFunctionVersion
+              IncludeBody: false
+            - EventType: origin-response
               LambdaFunctionARN: !Ref RelayFunctionVersion
               IncludeBody: false
 

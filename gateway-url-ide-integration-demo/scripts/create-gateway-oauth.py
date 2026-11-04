@@ -162,21 +162,26 @@ def main():
         # relies on allowedAudience (aud) + allowedClients (azp) + discoveryUrl (iss).
         # Cedar RBAC still controls which tools each team can call.
         if args.entra_no_scope_check:
+            # Path B: no scope checking — rely on aud + iss only.
+            # Do NOT set allowedClients: Entra sends the client ID in the "azp"
+            # claim, not "client_id". AgentCore's allowedClients checks "client_id"
+            # so setting it causes authentication failures with Entra tokens.
             authorizer_config = {
                 'customJWTAuthorizer': {
                     'discoveryUrl': discovery_url,
                     'allowedAudience': [args.cognito_client_id],
-                    'allowedClients': [args.entra_vscode_client_id],
                 }
             }
-            print("Using Entra ID mode (no scope check): aud+azp+iss only, Cedar handles authz",
+            print("Using Entra ID mode (no scope check): aud+iss only, Cedar handles authz",
                   file=sys.stderr)
         else:
+            # Path A: App Roles via "roles" array claim.
+            # Do NOT set allowedClients: same reason as above — Entra sends azp,
+            # not client_id. The roles claim check is the authorization control.
             authorizer_config = {
                 'customJWTAuthorizer': {
                     'discoveryUrl': discovery_url,
                     'allowedAudience': [args.cognito_client_id],
-                    'allowedClients': [args.entra_vscode_client_id],
                     'customClaims': [
                         {
                             'inboundTokenClaimName': 'roles',

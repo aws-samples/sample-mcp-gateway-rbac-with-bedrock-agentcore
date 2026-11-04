@@ -7,6 +7,71 @@ configuration work identically regardless of which IdP you use.
 
 ---
 
+## Key Lessons (read this first)
+
+These lessons were distilled from a complete end-to-end implementation with a production
+Entra ID tenant. They will save you significant troubleshooting time.
+
+Do not conflate the API application ID (token audience), the VS Code client ID (token
+requester), and the tenant ID (issuer and discovery configuration). These are three
+separate values that belong in three separate places. Mixing them up causes authentication
+failures that produce misleading error messages.
+
+Do not treat delegated scope consent and App Role assignment as substitutes. The delegated
+scope controls what VS Code requests during the OAuth authorization flow. The App Role is
+what the gateway checks in the token's `roles` claim for authorization. Both must be
+configured independently.
+
+Do not send the direct AgentCore gateway URL to VS Code. The custom CloudFront domain and
+its metadata relay are part of the OAuth discovery contract. VS Code must connect to the
+custom domain, not the gateway origin directly. The Lambda@Edge relay rewrites both the
+well-known metadata and the `WWW-Authenticate` Bearer challenge to advertise the custom
+domain. If VS Code ever sees the raw gateway URL in a Bearer challenge it will fail.
+
+Do not set `AllowedClients` on the AgentCore gateway when using Entra ID. Entra sends the
+client ID in the `azp` claim. AgentCore's `AllowedClients` checks for a `client_id` claim.
+These are different claim names and setting `AllowedClients` will cause authentication
+failures even when the token is otherwise valid.
+
+Do not use `AllowedScopes` with Entra tokens. AgentCore checks the `scope` claim. Entra
+sends delegated permissions in `scp`. They are different claim names and `allowedScopes`
+will always fail silently. Use `customClaims` on the `roles` claim instead.
+
+The `insufficient_scope` error from AgentCore is a catch-all that covers many different
+failure modes: metadata discovery failures, token validation failures, and claim matching
+failures all produce the same message. Treat it as a starting point, not a diagnosis.
+
+---
+
+## Confirmed Working Configuration (summary)
+
+This is the final configuration that was validated in production. The detailed steps
+for each component follow in the sections below.
+
+**Client flow:** VS Code with Authorization Code + PKCE using the signed-in user's
+delegated session. No local proxy required.
+
+**Custom domain:** A CloudFront distribution with a Lambda@Edge function that relays
+protected-resource metadata, rewrites the `resource` field and `scopes_supported` to
+use the custom domain, and rewrites `WWW-Authenticate` Bearer challenges to advertise
+the custom domain scope and `resource_metadata` URL.
+
+**Entra App Registration:**
+- Configured as an API registration with the custom MCP resource URI as the Application ID URI
+- A delegated `access_as_user` scope exposed on the API
+- The VS Code public client preauthorized for that scope
+- Configured to issue v2 tokens (tenant-specific v2 issuer)
+- An App Role with the same name assigned to developer users or groups
+
+**AgentCore gateway authorizer (`CUSTOM_JWT`):**
+- `discoveryUrl`: tenant-specific v2 OIDC discovery URL
+- `allowedAudience`: the API App Registration client ID (matches `aud` claim)
+- `allowedClients`: NOT configured (Entra sends client ID in `azp`, not `client_id`)
+- `allowedScopes`: NOT configured (Entra sends scopes in `scp`, not `scope`)
+- `customClaims`: checks the `roles` claim as `STRING_ARRAY` with `CONTAINS_ANY`
+
+---
+
 ## How it works
 
 VS Code triggers a browser-based Authorization Code + PKCE login when a developer first
