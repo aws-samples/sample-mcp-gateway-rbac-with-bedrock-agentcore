@@ -1,5 +1,15 @@
 # Team-Based RBAC with AWS Bedrock Chat Demo
 
+> ⚠️ **SECURITY NOTICE — fix in progress (do not rely on per-team isolation).**
+> A reported authorization issue means the per-team model and token-budget
+> isolation this demo illustrates **can be bypassed in a default deployment**.
+> The caller's `team` is read from the request body and is not tied to the
+> authenticated API key, so any valid team key can claim another team's models
+> and budget. Do not use this demo as a security reference, and do not rely on
+> the per-team separation, until this notice is removed. A fix (deriving the
+> team from the authenticated key, server-side, and failing closed) is on the
+> way.
+
 > **LLM Gateway with team-based access control, cost tracking, and guardrails**
 
 This demo shows how to build a centralized LLM gateway that controls which teams can access which Bedrock models, tracks costs per team, and enforces content guardrails - all without changing application code.
